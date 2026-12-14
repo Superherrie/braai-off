@@ -76,7 +76,6 @@ tfoot td{font-weight:700;border-top:2px solid var(--navy);border-bottom:0}
 .rank.win .nm{font-size:25px}.rank.win .tot{font-size:38px}
 .rank.win .sub{color:#E6E3EC}
 .row{display:flex;flex-wrap:wrap;gap:12px;margin:18px 0}
-.note{background:#E4FAF6;border:2px solid var(--teal);border-radius:12px;padding:12px 16px;margin:16px 0 0;font-weight:700}
 dialog{border:0;border-radius:16px;padding:22px;width:min(420px,calc(100vw - 32px));color:var(--ink)}
 dialog::backdrop{background:rgba(14,11,46,.6)}
 dialog h2{margin-top:0}
@@ -86,13 +85,15 @@ dialog .row{margin:18px 0 0;justify-content:flex-end}
 </style>
 </head>
 <body>
-<header><div class="wrap"><h1>Braai Off</h1><button id="timer"></button></div></header>
-<nav><div class="wrap"><button data-view="score">Score</button><button data-view="results">Results</button></div></nav>
+<header><div class="wrap"><h1>Braai Off</h1><button id="timer" hidden></button></div></header>
+<nav hidden><div class="wrap"><button data-view="score">Score</button><button data-view="results">Results</button></div></nav>
 <main class="wrap" id="main"><p style="margin-top:24px">Loading…</p></main>
 <footer hidden><div class="wrap"><div><strong id="sum"></strong><span id="state" role="status"></span></div><button class="go" id="next"></button></div></footer>
 <dialog id="dlg"><form method="dialog" id="dform"></form></dialog>
+
+<script src="config.js"></script>
 <script>
-const HOUR = 3600e3;
+const CFG = window.BRAAI_CONFIG, HOUR = 3600e3;
 const CATS = [
   {k:'taste',   n:'Taste & Flavour',           m:10, h:'Balance of seasoning, smokiness, overall flavour'},
   {k:'cooked',  n:'Meat Cooked Correctly',     m:10, h:'Correct doneness, not overcooked or undercooked'},
@@ -101,174 +102,204 @@ const CATS = [
   {k:'creative',n:'Creativity',                m:5,  h:'Interesting marinades, sauces, sides, or techniques'},
   {k:'sides',   n:'Side Dishes',               m:5,  h:'Quality and pairing of sides with the meat'},
   {k:'overall', n:'Overall Impression',        m:5,  h:'Would you want seconds?'}];
-const MAX = 50, IDX = [1,2,3], KEY = 'braai-off';
+const MAX = 50, IDX = [1,2,3];
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-const clean = s => String(s || '').replace(/[|\s]+/g, ' ').trim().slice(0, 24);
+const store = {
+  get(k, d){ try { return JSON.parse(localStorage.getItem('braai:' + k)) ?? d } catch { return d } },
+  set(k, v){ try { localStorage.setItem('braai:' + k, JSON.stringify(v)) } catch {} }
+};
 
-// Everything lives on this phone. Scores travel between phones inside the links judges send.
-const blank = () => ({teams:['Team 1','Team 2','Team 3'], judges:['','',''], scores:{}, start:0, me:0});
-let db = blank(), team = 1, view = 'score', showAll = false, note = '';
-function pull(){ try { db = {...blank(), ...JSON.parse(localStorage.getItem(KEY) || '{}')} } catch {} }
-function keep(){ try { localStorage.setItem(KEY, JSON.stringify(db)) } catch { note = 'This browser is not saving scores. Turn off private browsing.' } }
+let code = location.hash.slice(1).toLowerCase().replace(/[^a-z0-9]/g, '') || store.get('code', '');
+let ev = null, skew = 0, offline = false, saving = false, showAll = false;
+let me = 0, team = 1, view = 'score', local = {}, dirty = [];
 
+async function rpc(fn, body){
+  const r = await fetch(`${CFG.url}/rest/v1/rpc/${fn}`, {method:'POST', cache:'no-store',
+    headers:{apikey:CFG.anonKey, Authorization:'Bearer ' + CFG.anonKey, 'Content-Type':'application/json'},
+    body:JSON.stringify({p_code:code, ...body})});
+  const t = await r.text();
+  if (!r.ok) throw new Error(t);
+  return t ? JSON.parse(t) : null;
+}
 const key = (j, t) => j + '-' + t;
-const card = (j, t) => db.scores[key(j, t)] || {};
+const card = (j, t) => local[key(j, t)] || {};
 const count = c => CATS.filter(x => c[x.k]).length;
 const total = c => CATS.reduce((a, x) => a + (c[x.k] || 0), 0);
-const judgeName = j => db.judges[j-1] || 'Judge ' + j;
-const started = j => IDX.some(t => count(card(j, t)));
-const complete = j => IDX.every(t => count(card(j, t)) === CATS.length);
+const progress = j => { const n = IDX.reduce((a, t) => a + count(card(j, t)), 0), all = IDX.length * CATS.length; return n === all ? 'All scored' : n ? `${n} of ${all} scored` : 'Tap to start'; };
+const judgeName = j => ev.judges[j-1] || 'Judge ' + j;
+const keep = () => { store.set(code + ':local', local); store.set(code + ':dirty', dirty); };
 
-const base = () => location.origin + location.pathname;
-const pack = j => IDX.map(t => CATS.map(c => (card(j, t)[c.k] || 0).toString(16)).join('')).join('');
-const sendLink = j => base() + '#' + new URLSearchParams({from:j, n:judgeName(j), s:pack(j)});
-const inviteLink = () => base() + '#' + new URLSearchParams({teams:db.teams.join('|'), ...(db.start ? {start:db.start} : {})});
+// Pull everyone's scores; anything of ours not yet saved wins over the server copy.
+async function load(){
+  const d = await rpc('braai_get');
+  offline = false;
+  if (!d) return false;
+  skew = new Date(d.now) - Date.now();
+  const fresh = {};
+  d.scores.forEach(s => fresh[key(s.judge, s.team)] = s.scores);
+  dirty.forEach(k => fresh[k] = local[k]);
+  const changed = JSON.stringify([ev && ev.teams, ev && ev.judges, sortKeys(local)]) !== JSON.stringify([d.teams, d.judges, sortKeys(fresh)]);
+  local = fresh; ev = d; keep();
+  return changed ? 'changed' : true;
+}
+const sortKeys = o => Object.keys(o).sort().map(k => [k, CATS.map(c => o[k][c.k] || 0)]);
 
-function readLink(){
-  const p = new URLSearchParams(location.hash.slice(1));
-  if (location.hash) history.replaceState(null, '', location.pathname);
-  if (p.has('teams')) {
-    const n = p.get('teams').split('|');
-    db.teams = IDX.map(t => clean(n[t-1]) || 'Team ' + t);
-    const s = +p.get('start'); if (s > 0 && s <= Date.now() + 6e4) db.start = s;
-    keep();
-  }
-  if (p.has('s')) {
-    const s = p.get('s'), from = +p.get('from'), name = clean(p.get('n'));
-    const ok = /^[0-9a]{21}$/.test(s) && IDX.includes(from) && name &&
-      [...s].every((ch, i) => parseInt(ch, 16) <= CATS[i % 7].m);
-    if (!ok) { note = 'That score link is incomplete. Ask the judge to send it again.'; view = 'results'; return; }
-    // Same judge sending again replaces their old card; two people who both picked "Judge 1" get separate places.
-    const same = IDX.find(j => judgeName(j).toLowerCase() === name.toLowerCase());
-    const slot = same || [from, ...IDX].find(j => !db.judges[j-1] && !started(j));
-    view = 'results'; showAll = false;
-    if (!slot) { note = `Three judges are already in, so ${name}'s scores were not added.`; return; }
-    if (name !== 'Judge ' + slot) db.judges[slot-1] = name;
-    IDX.forEach(t => { const c = {}; CATS.forEach((x, i) => { const v = parseInt(s[(t-1) * 7 + i], 16); if (v) c[x.k] = v; }); db.scores[key(slot, t)] = c; });
-    keep();
-    note = `${name}'s scores ${same ? 'updated' : 'added'}.`;
-  }
+async function flush(){
+  if (saving) return;
+  saving = true;
+  try {
+    while (dirty.length) {
+      const k = dirty[0], sent = JSON.stringify(local[k]), [j, t] = k.split('-').map(Number);
+      await rpc('braai_save', {p_judge:j, p_team:t, p_scores:local[k]});
+      if (JSON.stringify(local[k]) === sent) dirty = dirty.filter(x => x !== k);
+      keep();
+    }
+    offline = false;
+  } catch (e) { offline = true; }
+  saving = false;
+  foot();
 }
 
 function render(){
+  $('nav').hidden = !ev; $('#timer').hidden = !ev;
   document.querySelectorAll('nav button').forEach(b => b.dataset.view === view ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
-  $('#main').innerHTML = (note ? `<p class="note" role="status">${esc(note)}</p>` : '') + (view === 'results' ? results() : db.me ? scoring() : pick());
+  $('#main').innerHTML = !ev ? askCode() : view === 'results' ? results() : me ? scoring() : pick();
   foot(); tick();
 }
+function askCode(){
+  return `<h2>Enter the event code</h2><p class="mute">Open the link you were sent, or type the code at the end of it.</p>
+  <form id="codeform"><label>Event code<input name="code" autocapitalize="none" autocomplete="off" required></label><button class="go wide">Open</button></form>`;
+}
 function pick(){
-  return `<h2>Which judge are you?</h2><p class="mute">Score all three teams, then send your scores to the organiser.</p>` +
-    IDX.map(j => `<button class="big" data-judge="${j}">${esc(judgeName(j))}<small>${complete(j) ? 'All scored' : started(j) ? 'Busy scoring' : 'Tap to start'}</small></button>`).join('') +
-    `<p class="mute">Sharing one phone? Each judge picks their own name here in turn.</p>`;
+  return `<h2>Which judge are you?</h2><p class="mute">Each judge scores all three teams on their own phone.</p>` +
+    IDX.map(j => `<button class="big" data-judge="${j}">${esc(judgeName(j))}<small>${progress(j)}</small></button>`).join('');
 }
 function teamButtons(){
-  return IDX.map(t => `<button data-team="${t}" aria-pressed="${t === team}">${esc(db.teams[t-1])}<span>${count(card(db.me, t))} of ${CATS.length}</span></button>`).join('');
+  return IDX.map(t => `<button data-team="${t}" aria-pressed="${t === team}">${esc(ev.teams[t-1])}<span>${count(card(me, t))} of ${CATS.length}</span></button>`).join('');
 }
 function scoring(){
-  const c = card(db.me, team);
-  return `<div class="who"><span>Judge: <b>${esc(judgeName(db.me))}</b></span><button class="link" data-act="switch">Change judge</button></div>
+  const c = card(me, team);
+  return `<div class="who"><span>Judge: <b>${esc(judgeName(me))}</b></span><button class="link" data-act="switch">Change judge</button></div>
   <div class="teams" id="teams">${teamButtons()}</div>` +
   CATS.map(x => `<section class="cat" data-cat="${x.k}"><h3>${esc(x.n)}<b class="${c[x.k] ? 'on' : ''}">${c[x.k] || '–'} / ${x.m}</b></h3><p>${esc(x.h)}</p>
     <div class="pts" role="group" aria-label="${esc(x.n)}">${Array.from({length:x.m}, (_, i) => `<button data-pt="${i+1}" aria-pressed="${c[x.k] === i+1}">${i+1}</button>`).join('')}</div></section>`).join('');
 }
 function results(){
-  const done = IDX.every(complete), mine = db.me && started(db.me);
-  const send = mine ? `<div class="row"><button class="go wide" data-act="send">Send my scores</button></div>
-    <p class="mute">${complete(db.me) ? '' : 'You still have scores to fill in. '}Send the link to the organiser. Opening it adds your scores to their phone.</p>` : '';
-  const grid = `<h2>${done ? 'All scores are in' : 'Scores on this phone'}</h2>
-  <table><thead><tr><th>Judge</th>${db.teams.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead><tbody>${
+  const done = IDX.every(j => IDX.every(t => count(card(j, t)) === CATS.length));
+  const grid = `<h2>${done ? 'All scores are in' : 'Judging in progress'}</h2>
+  <table><thead><tr><th>Judge</th>${ev.teams.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead><tbody>${
     IDX.map(j => `<tr><td>${esc(judgeName(j))}</td>${IDX.map(t => { const n = count(card(j, t)); return `<td class="${n === CATS.length ? 'ok' : ''}">${n === CATS.length ? 'Done' : n + ' of ' + CATS.length}</td>` }).join('')}</tr>`).join('')}</tbody></table>`;
-  const tools = `<h2>Organiser</h2><p class="mute">Set the team names, invite the judges, then open each judge's link on this phone.</p>
-    <div class="row"><button class="go quiet" data-act="names">Team names</button><button class="go quiet" data-act="invite">Invite judges</button><button class="go quiet" data-act="clear">Start over</button></div>`;
-  if (!showAll) return grid + `<div class="row"><button class="go wide ${done ? '' : 'quiet'}" data-act="reveal">${done ? 'Reveal the winner' : 'Show scores so far'}</button></div>` + (done ? '' : send) + tools;
+  const tools = `<div class="row"><button class="go quiet" data-act="names">Team names</button><button class="go quiet" data-act="share">Share link</button></div>`;
+  if (!showAll) return grid + `<div class="row"><button class="go wide" data-act="reveal">${done ? 'Reveal the winner' : 'Show scores so far'}</button></div>` + tools;
   const rows = IDX.map(t => ({t, sum:IDX.reduce((a, j) => a + total(card(j, t)), 0)})).sort((a, b) => b.sum - a.sum || a.t - b.t);
   const place = r => 1 + rows.filter(x => x.sum > r.sum).length;
   const tie = rows[0].sum > 0 && rows[0].sum === rows[1].sum;
   return `<h2>${!done ? 'Scores so far' : tie ? 'It’s a tie' : 'We have a winner'}</h2>` +
-    rows.map(r => `<div class="rank ${done && place(r) === 1 ? 'win' : ''}"><span class="pos">${place(r)}</span><span class="nm">${esc(db.teams[r.t-1])}</span><span class="tot">${r.sum}</span>
+    rows.map(r => `<div class="rank ${done && place(r) === 1 ? 'win' : ''}"><span class="pos">${place(r)}</span><span class="nm">${esc(ev.teams[r.t-1])}</span><span class="tot">${r.sum}</span>
       <span class="sub">out of ${MAX * 3}. ${IDX.map(j => `${esc(judgeName(j))} ${total(card(j, r.t))}`).join(', ')}</span></div>`).join('') +
-    (done ? '' : `<p class="mute">Not final: not every judge's scores are on this phone yet.</p>`) +
-    `<h2>Points by category</h2><table><thead><tr><th>Category</th>${db.teams.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead><tbody>${
+    (done ? '' : `<p class="mute">Not final: some judges are still scoring.</p>`) +
+    `<h2>Points by category</h2><table><thead><tr><th>Category</th>${ev.teams.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead><tbody>${
       CATS.map(x => `<tr><td>${esc(x.n)} <span class="mute">/ ${x.m * 3}</span></td>${IDX.map(t => `<td>${IDX.reduce((a, j) => a + (card(j, t)[x.k] || 0), 0)}</td>`).join('')}</tr>`).join('')
     }</tbody><tfoot><tr><td>Total / ${MAX * 3}</td>${IDX.map(t => `<td>${rows.find(r => r.t === t).sum}</td>`).join('')}</tr></tfoot></table>
-    <div class="row"><button class="go quiet wide" data-act="hide">Hide scores</button></div>` + (done ? '' : send) + tools;
+    <div class="row"><button class="go quiet wide" data-act="hide">Hide scores</button></div>` + tools;
 }
 function foot(){
-  const on = view === 'score' && db.me;
+  const on = ev && view === 'score' && me;
   $('footer').hidden = !on;
   if (!on) return;
-  const c = card(db.me, team), n = count(c), full = n === CATS.length;
+  const c = card(me, team), n = count(c), full = n === CATS.length;
   $('#sum').innerHTML = `${total(c)} <i>/ ${MAX}</i>`;
-  $('#state').textContent = n === 0 ? 'Not scored yet' : full ? 'All scored' : `${CATS.length - n} to go`;
-  const left = IDX.filter(t => t !== team && count(card(db.me, t)) < CATS.length);
+  const st = $('#state');
+  st.className = offline ? 'bad' : '';
+  st.textContent = offline ? 'No signal. Kept on this phone, retrying.' : dirty.length ? 'Saving…' : n === 0 ? 'Not scored yet' : full ? 'Saved, all scored' : `Saved, ${CATS.length - n} to go`;
+  const left = IDX.filter(t => t !== team && count(card(me, t)) < CATS.length);
   const b = $('#next');
   b.className = 'go' + (full ? '' : ' quiet');
   b.dataset.to = left.length ? (left.find(t => t > team) || left[0]) : 'results';
-  b.textContent = left.length ? 'Next team' : 'Finish';
+  b.textContent = left.length ? 'Next team' : 'Results';
 }
 function tick(){
+  if (!ev) return;
   const b = $('#timer');
-  if (!db.start) { b.textContent = 'Start 1 hour'; b.className = ''; return; }
-  const s = Math.ceil(Math.max(0, HOUR - (Date.now() - db.start)) / 1000);
+  if (!ev.started_at) { b.textContent = 'Start 1 hour'; b.className = ''; return; }
+  const ms = Math.max(0, HOUR - (Date.now() + skew - new Date(ev.started_at))), s = Math.ceil(ms / 1000);
   b.textContent = s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} left` : 'Time is up';
   b.className = s <= 600 ? 'low' : '';
 }
 
-function ask(html, label, run){
+// One dialog for names, joining as a judge and the timer.
+function ask(html, onOk){
   const d = $('#dlg');
-  $('#dform').innerHTML = html + `<div class="row"><button class="go quiet" type="button" data-close>Cancel</button><button class="go">${label}</button></div>`;
-  $('#dform').onsubmit = e => { e.preventDefault(); run(new FormData(e.target)); keep(); d.close(); render(); scrollTo(0, 0); };
+  $('#dform').innerHTML = html + `<div class="row"><button class="go quiet" value="no" formnovalidate type="button" data-close>Cancel</button><button class="go" value="ok">${onOk.label}</button></div>`;
+  $('#dform').onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try { await onOk.run(f); d.close(); await load(); render(); }
+    catch { let m = $('#derr'); if (!m) { m = document.createElement('p'); m.id = 'derr'; m.setAttribute('role', 'alert'); $('#dform').append(m); } m.textContent = 'Could not save. Check your signal and try again.'; }
+  };
   d.showModal();
 }
-async function share(b, url, text){
-  try {
-    if (navigator.share) await navigator.share({text, url});
-    else { await navigator.clipboard.writeText(text + ' ' + url); b.textContent = 'Link copied'; }
-  } catch (e) {
-    if (e.name !== 'AbortError') ask(`<h2>Copy this link</h2><label>Link<input readonly value="${esc(url)}"></label>`, 'Done', () => {});
-  }
-}
 
-document.addEventListener('click', e => {
+document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
   const d = b.dataset;
   if ('close' in d) return $('#dlg').close();
-  const go = () => { note = ''; render(); scrollTo(0, 0); };
-  if (d.view) { pull(); view = d.view; return go(); }
+  if (d.view) { view = d.view; render(); scrollTo(0, 0); if (view === 'results') refresh(); return; }
   if (d.judge) {
     const j = +d.judge;
-    return ask(`<h2>Judge ${j}</h2><label>Your name<input name="n" maxlength="24" value="${esc(db.judges[j-1])}" required autocomplete="off"></label>`, 'Start scoring',
-      f => { db.judges[j-1] = clean(f.get('n')); db.me = j; team = 1; note = ''; });
+    if (ev.judges[j-1]) { me = j; team = 1; store.set(code + ':me', me); render(); scrollTo(0, 0); return; }
+    return ask(`<h2>Judge ${j}</h2><label>Your name<input name="n" maxlength="24" value="${esc(ev.judges[j-1])}" required autocomplete="off"></label>`,
+      {label:'Start scoring', run:async f => { await rpc('braai_name', {p_kind:'judge', p_idx:j, p_name:f.get('n')}); me = j; team = 1; store.set(code + ':me', me); }});
   }
-  if (d.team) { team = +d.team; return go(); }
+  if (d.team) { team = +d.team; render(); scrollTo(0, 0); return; }
   if (d.pt) {
-    const sec = b.closest('.cat'), k = sec.dataset.cat, c = {...card(db.me, team)}, v = +d.pt;
+    const sec = b.closest('.cat'), k = sec.dataset.cat, c = {...card(me, team)}, v = +d.pt, id = key(me, team);
     if (c[k] === v) delete c[k]; else c[k] = v;
-    db.scores[key(db.me, team)] = c; keep();
+    local[id] = c; if (!dirty.includes(id)) dirty.push(id); keep();
     sec.querySelectorAll('[data-pt]').forEach(x => x.setAttribute('aria-pressed', c[k] === +x.dataset.pt));
-    const s = sec.querySelector('h3 b');
-    s.textContent = `${c[k] || '–'} / ${CATS.find(x => x.k === k).m}`; s.className = c[k] ? 'on' : '';
+    const m = CATS.find(x => x.k === k).m, s = sec.querySelector('h3 b');
+    s.textContent = `${c[k] || '–'} / ${m}`; s.className = c[k] ? 'on' : '';
     $('#teams').innerHTML = teamButtons();
-    return foot();
+    foot(); flush(); return;
   }
-  if (b.id === 'next') { if (d.to === 'results') view = 'results'; else team = +d.to; return go(); }
-  if (b.id === 'timer') return db.start
-    ? ask(`<h2>Reset the timer?</h2><p>This clears the countdown on this phone. Scores are not affected.</p>`, 'Reset', () => { db.start = 0; })
-    : ask(`<h2>Start the hour?</h2><p>The 1 hour countdown starts now on this phone.</p>`, 'Start', () => { db.start = Date.now(); });
-  if (d.act === 'switch') { db.me = 0; keep(); return go(); }
-  if (d.act === 'reveal') { showAll = true; return go(); }
-  if (d.act === 'hide') { showAll = false; return go(); }
-  if (d.act === 'send') return share(b, sendLink(db.me), `Braai Off scores from ${judgeName(db.me)}:`);
-  if (d.act === 'invite') return share(b, inviteLink(), 'Braai Off judging. Open this to score:');
-  if (d.act === 'clear') return ask(`<h2>Start over?</h2><p>This clears all scores, judges, team names and the timer on this phone. It can't be undone.</p>`, 'Clear everything', () => { db = blank(); team = 1; view = 'score'; showAll = false; note = ''; });
-  if (d.act === 'names') return ask(`<h2>Team names</h2>` + IDX.map(t => `<label>Team ${t}<input name="t${t}" maxlength="24" value="${esc(db.teams[t-1])}" autocomplete="off"></label>`).join(''), 'Save names',
-    f => IDX.forEach(t => { db.teams[t-1] = clean(f.get('t' + t)) || 'Team ' + t; }));
+  if (b.id === 'next') { if (d.to === 'results') view = 'results'; else team = +d.to; render(); scrollTo(0, 0); return; }
+  if (b.id === 'timer') {
+    if (!ev.started_at) return ask(`<h2>Start the hour?</h2><p>The 1 hour countdown starts now on every phone.</p>`, {label:'Start', run:() => rpc('braai_timer', {p_on:true})});
+    return ask(`<h2>Reset the timer?</h2><p>This clears the countdown on every phone. Scores are not affected.</p>`, {label:'Reset', run:() => rpc('braai_timer', {p_on:false})});
+  }
+  if (d.act === 'switch') { me = 0; store.set(code + ':me', 0); render(); scrollTo(0, 0); }
+  if (d.act === 'reveal') { try { await load() } catch {} showAll = true; render(); scrollTo(0, 0); }
+  if (d.act === 'hide') { showAll = false; render(); scrollTo(0, 0); }
+  if (d.act === 'names') ask(`<h2>Team names</h2>` + IDX.map(t => `<label>Team ${t}<input name="t${t}" maxlength="24" value="${esc(ev.teams[t-1])}" autocomplete="off"></label>`).join(''),
+    {label:'Save names', run:async f => { for (const t of IDX) if (f.get('t' + t).trim() !== ev.teams[t-1]) await rpc('braai_name', {p_kind:'team', p_idx:t, p_name:f.get('t' + t)}); }});
+  if (d.act === 'share') {
+    const url = location.origin + location.pathname + '#' + code;
+    try { if (navigator.share) await navigator.share({title:'Braai Off scoring', url}); else { await navigator.clipboard.writeText(url); b.textContent = 'Link copied'; } } catch {}
+  }
 });
+document.addEventListener('submit', e => {
+  if (e.target.id !== 'codeform') return;
+  e.preventDefault();
+  location.hash = new FormData(e.target).get('code').trim().split('#').pop();
+});
+addEventListener('hashchange', () => location.reload());
 
-addEventListener('hashchange', () => { if (location.hash) { pull(); readLink(); render(); scrollTo(0, 0); } });
-addEventListener('storage', () => { if (!$('#dlg').open) { pull(); render(); } });
-pull(); readLink(); render();
-setInterval(tick, 500);
+async function refresh(){
+  if (!ev || $('#dlg').open) return;
+  if (dirty.length) await flush();
+  try { if (await load() === 'changed') render(); else { foot(); tick(); } } catch { offline = true; foot(); }
+}
+(async () => {
+  if (code) {
+    local = store.get(code + ':local', {}); dirty = store.get(code + ':dirty', []); me = store.get(code + ':me', 0);
+    try { if (await load()) { store.set('code', code); if (location.hash.slice(1) !== code) history.replaceState(null, '', '#' + code); } }
+    catch { $('#main').innerHTML = '<h2>No connection</h2><p>The scoring page could not be reached. Check your signal.</p><button class="go" onclick="location.reload()">Try again</button>'; return; }
+  }
+  render(); if (dirty.length) flush();
+  setInterval(refresh, 5000); setInterval(tick, 500);
+  document.addEventListener('visibilitychange', () => document.hidden || refresh());
+})();
 </script>
 </body>
 </html>

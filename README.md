@@ -1,8 +1,8 @@
 # Braai Off scoring
 
-Phone scorecard for a braai competition: 3 judges, 3 teams, 7 categories, 50 points per judge per team, with a 1 hour countdown.
+Phone scorecard for a braai competition: 3 judges, 3 teams, 7 categories, 50 points per judge per team, with a shared 1 hour countdown.
 
-- Live: https://superherrie.github.io/braai-off/
-- One static page, no build and no database. Scores stay on each phone.
-- Each judge taps "Send my scores", which makes a link holding their scores. Opening the three links on one phone adds them up and shows the winner.
-- `supabase/001_init.sql` and `config.js` belong to a live-sync version that is not connected. The tables have not been created.
+- Live: https://superherrie.github.io/braai-off/ (needs the event code at the end of the link)
+- Plain static site, no build: `index.html`, `config.js`.
+- Data: the shared Supabase project, tables `braai_events` and `braai_scores`. The tables are closed; the page uses the `braai_*` functions, which need the event code. Schema in `supabase/001_init.sql`.
+- New event: add a row to `braai_events` with a new code and judge names, and share the link with `#code`.
