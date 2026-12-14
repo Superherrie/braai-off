@@ -110,7 +110,8 @@ const store = {
   set(k, v){ try { localStorage.setItem('braai:' + k, JSON.stringify(v)) } catch {} }
 };
 
-let code = location.hash.slice(1).toLowerCase().replace(/[^a-z0-9]/g, '') || store.get('code', '');
+const findCode = s => { try { s = decodeURIComponent(s) } catch {} return ([...s.matchAll(/(?:#|[?&]e=)([a-z0-9]{8,20})/gi)].pop() || [])[1]?.toLowerCase() || ''; };
+let code = findCode(location.href) || store.get('code', '');
 let ev = null, skew = 0, offline = false, saving = false, showAll = false;
 let me = 0, team = 1, view = 'score', local = {}, dirty = [];
 
@@ -168,7 +169,7 @@ function render(){
   foot(); tick();
 }
 function askCode(){
-  return `<h2>Enter the event code</h2><p class="mute">Open the link you were sent, or type the code at the end of it.</p>
+  return `<h2>Enter the event code</h2><p class="mute">${code ? 'The code “' + esc(code) + '” was not found. Check it and try again.' : 'Open the link you were sent, or type the code at the end of it.'}</p>
   <form id="codeform"><label>Event code<input name="code" autocapitalize="none" autocomplete="off" required></label><button class="go wide">Open</button></form>`;
 }
 function pick(){
@@ -274,14 +275,15 @@ document.addEventListener('click', async e => {
   if (d.act === 'names') ask(`<h2>Team names</h2>` + IDX.map(t => `<label>Team ${t}<input name="t${t}" maxlength="24" value="${esc(ev.teams[t-1])}" autocomplete="off"></label>`).join(''),
     {label:'Save names', run:async f => { for (const t of IDX) if (f.get('t' + t).trim() !== ev.teams[t-1]) await rpc('braai_name', {p_kind:'team', p_idx:t, p_name:f.get('t' + t)}); }});
   if (d.act === 'share') {
-    const url = location.origin + location.pathname + '?live#' + code;
+    const url = location.origin + location.pathname + '?e=' + code;
     try { if (navigator.share) await navigator.share({title:'Braai Off scoring', url}); else { await navigator.clipboard.writeText(url); b.textContent = 'Link copied'; } } catch {}
   }
 });
 document.addEventListener('submit', e => {
   if (e.target.id !== 'codeform') return;
   e.preventDefault();
-  location.hash = new FormData(e.target).get('code').trim().split('#').pop();
+  const v = new FormData(e.target).get('code');
+  location.replace(location.pathname + '?e=' + (findCode(v) || v.toLowerCase().replace(/[^a-z0-9]/g, '')));
 });
 addEventListener('hashchange', () => location.reload());
 
