@@ -274,7 +274,7 @@ document.addEventListener('click', async e => {
   if (d.act === 'names') ask(`<h2>Team names</h2>` + IDX.map(t => `<label>Team ${t}<input name="t${t}" maxlength="24" value="${esc(ev.teams[t-1])}" autocomplete="off"></label>`).join(''),
     {label:'Save names', run:async f => { for (const t of IDX) if (f.get('t' + t).trim() !== ev.teams[t-1]) await rpc('braai_name', {p_kind:'team', p_idx:t, p_name:f.get('t' + t)}); }});
   if (d.act === 'share') {
-    const url = location.origin + location.pathname + '#' + code;
+    const url = location.origin + location.pathname + '?live#' + code;
     try { if (navigator.share) await navigator.share({title:'Braai Off scoring', url}); else { await navigator.clipboard.writeText(url); b.textContent = 'Link copied'; } } catch {}
   }
 });
